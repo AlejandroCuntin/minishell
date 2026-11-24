@@ -31,6 +31,8 @@ static int interactive = 0;
 static pid_t shell_pgid;
 static volatile sig_atomic_t interrupted = 0;
 
+static void reap_jobs(int notify);
+
 static void on_sigint(int signum)
 {
     ssize_t written;
@@ -39,6 +41,16 @@ static void on_sigint(int signum)
     interrupted = 1;
     written = write(STDOUT_FILENO, "\n", 1);
     (void)written;
+}
+
+static void on_sigchld(int signum)
+{
+    int saved_errno;
+
+    (void)signum;
+    saved_errno = errno;
+    reap_jobs(1);
+    errno = saved_errno;
 }
 
 static void set_signal(int number, void (*handler)(int))
@@ -89,7 +101,7 @@ static void mark_finished(pid_t pid)
     }
 }
 
-static void reap_jobs(void)
+static void reap_jobs(int notify)
 {
     pid_t pid;
     int status;
@@ -100,8 +112,13 @@ static void reap_jobs(void)
         mark_finished(pid);
     for (item = jobs; item != NULL; item = next) {
         next = item->next;
-        if (item->remaining == 0)
+        if (item->remaining == 0) {
+            if (notify && item->id != 0) {
+                printf("\n[%d]+   Done\t%s\n", item->id, item->text);
+                fflush(stdout);
+            }
             remove_job(item);
+        }
     }
 }
 
@@ -124,13 +141,19 @@ static void redirect_fd(const char *path, int target, int flags)
 }
 
 static void child_command(tline *line, int index, int input_fd,
-                          int output_fd, int close_fd, pid_t pgid)
+                          int output_fd, int close_fd, pid_t pgid,
+                          const sigset_t *oldmask)
 {
+    if (sigprocmask(SIG_SETMASK, oldmask, NULL) == -1) {
+        perror("sigprocmask");
+        _exit(EXIT_FAILURE);
+    }
     if (setpgid(0, pgid) == -1 && errno != EACCES) {
         perror("setpgid");
         _exit(EXIT_FAILURE);
     }
     set_signal(SIGINT, SIG_DFL);
+    set_signal(SIGCHLD, SIG_DFL);
     set_signal(SIGQUIT, SIG_DFL);
     set_signal(SIGTTOU, SIG_DFL);
 
@@ -201,6 +224,8 @@ static void run_pipeline(tline *line, const char *text)
     int previous;
     int pipe_fd[2];
     pid_t pid;
+    sigset_t mask;
+    sigset_t oldmask;
 
     item = calloc(1, sizeof(*item));
     if (item == NULL) {
@@ -211,6 +236,13 @@ static void run_pipeline(tline *line, const char *text)
     item->text = strdup(text);
     if (item->pids == NULL || item->text == NULL) {
         perror("memoria");
+        free_job(item);
+        return;
+    }
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &mask, &oldmask) == -1) {
+        perror("sigprocmask");
         free_job(item);
         return;
     }
@@ -235,7 +267,7 @@ static void run_pipeline(tline *line, const char *text)
         if (pid == 0)
             child_command(line, i, previous,
                           pipe_fd[1] >= 0 ? pipe_fd[1] : STDOUT_FILENO,
-                          pipe_fd[0], item->pgid);
+                          pipe_fd[0], item->pgid, &oldmask);
         if (item->pgid == 0)
             item->pgid = pid;
         if (setpgid(pid, item->pgid) == -1 && errno != EACCES && errno != ESRCH)
@@ -252,6 +284,7 @@ static void run_pipeline(tline *line, const char *text)
     if (previous != STDIN_FILENO)
         close(previous);
     if (item->remaining == 0) {
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
         free_job(item);
         return;
     }
@@ -271,12 +304,14 @@ static void run_pipeline(tline *line, const char *text)
         *tail = item;
         printf("[%d]\n", (int)item->last_pid);
         fflush(stdout);
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
     } else {
         /* Foreground jobs also use the list so wait_for_job can track every PID. */
         item->next = jobs;
         jobs = item;
         wait_for_job(item);
         remove_job(item);
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
     }
 }
 
@@ -341,12 +376,18 @@ static void builtin_umask(tcommand *command)
 static void builtin_jobs(void)
 {
     job *item;
+    sigset_t mask;
+    sigset_t oldmask;
 
-    reap_jobs();
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &mask, &oldmask);
+    reap_jobs(1);
     for (item = jobs; item != NULL; item = item->next) {
         if (item->id != 0)
             printf("[%d]+   Running\t%s\n", item->id, item->text);
     }
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
 }
 
 static void builtin_fg(tcommand *command)
@@ -355,11 +396,17 @@ static void builtin_fg(tcommand *command)
     job *chosen;
     char *end;
     long id;
+    sigset_t mask;
+    sigset_t oldmask;
 
-    reap_jobs();
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &mask, &oldmask);
+    reap_jobs(1);
     chosen = NULL;
     if (command->argc > 2) {
         fprintf(stderr, "fg: demasiados argumentos\n");
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
         return;
     }
     if (command->argc == 2) {
@@ -367,6 +414,7 @@ static void builtin_fg(tcommand *command)
         id = strtol(command->argv[1], &end, 10);
         if (errno != 0 || *end != '\0' || id < 1) {
             fprintf(stderr, "fg: identificador inválido\n");
+            sigprocmask(SIG_SETMASK, &oldmask, NULL);
             return;
         }
         for (item = jobs; item != NULL; item = item->next) {
@@ -381,6 +429,7 @@ static void builtin_fg(tcommand *command)
     }
     if (chosen == NULL) {
         fprintf(stderr, "fg: trabajo no encontrado\n");
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
         return;
     }
     printf("%s\n", chosen->text);
@@ -389,6 +438,7 @@ static void builtin_fg(tcommand *command)
         perror("kill");
     wait_for_job(chosen);
     remove_job(chosen);
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
 }
 
 static int run_builtin(tline *line)
@@ -439,10 +489,10 @@ int main(void)
     interactive = isatty(STDIN_FILENO);
     shell_pgid = getpgrp();
     set_signal(SIGINT, on_sigint);
+    set_signal(SIGCHLD, on_sigchld);
     set_signal(SIGQUIT, SIG_IGN);
     set_signal(SIGTTOU, SIG_IGN);
     for (;;) {
-        reap_jobs();
         printf("msh> ");
         fflush(stdout);
         errno = 0;
