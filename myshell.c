@@ -14,6 +14,7 @@
 
 #include "parser.h"
 
+//Creamos el struct de nuestro trabajo
 typedef struct job {
     int id;
     pid_t pgid;
