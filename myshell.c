@@ -70,6 +70,7 @@ static void set_signal(int number, void (*handler)(int))
 /* Libera la memoria asociada a un trabajo */
 static void free_job(job *item)
 {
+    //Libera toda la memoria dinámica de un nodo job (su array pids, el string text y el propio struct)
     free(item->pids);
     free(item->text);
     free(item);
@@ -78,6 +79,7 @@ static void free_job(job *item)
 /* Elimina un trabajo de la lista enlazada y libera su memoria */
 static void remove_job(job *item)
 {
+    //Busca un job en la lista enlazada usando el doble puntero cursor, lo desengancha, llamda a free_job y, si la lista queda vacía, reinicia next_job_id = 1
     job **cursor;
 
     cursor = &jobs;
@@ -93,6 +95,7 @@ static void remove_job(job *item)
 /* Busca el PID terminado en la lista de trabajos y actualiza los restantes */
 static void mark_finished(pid_t pid)
 {
+    //Dado un pid que acaba de terminar, lo busca en los trabajos de la lista, lo pone a 0 y resta 1 a item->remaining
     job *item;
     int i;
 
@@ -110,6 +113,7 @@ static void mark_finished(pid_t pid)
 /* Recoge hijos terminados sin bloquear y avisa si acaba un trabajo en background */
 static void reap_jobs(int notify)
 {
+    //Hace un bucle con waitpid(-1, &status, WNOHANG) para recoger todos los hijos terminados sin bloquear (evitando procesos zombis.
     pid_t pid;
     int status;
     job *item;
@@ -132,6 +136,7 @@ static void reap_jobs(int notify)
 /* Abre un fichero y redirige sobre el descriptor indicado (stdin, stdout o stderr) */
 static void redirect_fd(const char *path, int target, int flags)
 {
+
     int fd;
 
     if (path == NULL)
@@ -494,31 +499,67 @@ static int run_builtin(tline *line)
 
 int main(void)
 {
+    //Buffer donde getline guarda la línea que escribes. getline reserva y agranda su memoria automaticamente
     char *input;
+
+    //Copia limpia de input para guardarla como texto del comando en jobs, fg y avisos Done
     char *text;
+
+    //Tamaño actual reservado en memoria para input (lo gestiona getline)
     size_t capacity;
+
+    //Número de caracteres que leyó getline, o -1 si hubo EOF (Ctrl-D) o una señal la interrumpió
     ssize_t length;
+
+    //Puntero a la estructura que devuelve tokenize(input) con los mandatos, argumentos, redirecciones y &.
     tline *line;
+
+    //Código que devuelve run_builtin(linea): 0 = no es interno, 1 = interno ejecutado, 2 = el usuario exit
     int result;
+
+    //Puuntero auxiliar al final de main para ir recorirendo y liberando la lista jobs antes de cerra el programa.
     job *item;
 
+
+    //Obligatorio antes de llamar a getline la primera vez para que sepa que debe hacer el malloc inicial.
     input = NULL;
     capacity = 0;
+
+    //Comprueba si la entreda es una terminal real (teclado) o un fichero/pipe redirigido. Solo usamos tcsetpgrp si es 1.
     interactive = isatty(STDIN_FILENO);
+
+    //Guarda el grupo de procesos de la propia minishell para poder recuperar la terminal despues de ejecutar un trabajo en primer plano
     shell_pgid = getpgrp();
+    
+    //Captura Ctrl-C para que no cierre la minishell.
     set_signal(SIGINT, on_sigint);
+
+    //Captura cuando termina un hijo para activar "sigchld_received"
     set_signal(SIGCHLD, on_sigchld);
+
+    //Ignora Ctrl-\ en la minishell (los hijos luego lo restauran a SIG_DFL)
     set_signal(SIGQUIT, SIG_IGN);
+
+    //Ignora SIGTTOU para que la minishell pueda recuperar la terminal con tcsetpgrp sin que el sistema la suspenda
     set_signal(SIGTTOU, SIG_IGN);
+
+    //Bucle principal del interprete
     for (;;) {
+        //si vale 1, lo devuelve y lo pone a 0 y llama a reap_jobs(1)
         if (sigchld_received) {
             sigchld_received = 0;
             reap_jobs(1);
         }
+
+        //Imprime el prompt y vacía el buffer de salida inmediatamente (como no lleva \n, sin fflush no aparecería en pantalla antes de leer)
         printf("msh> ");
         fflush(stdout);
+
+        //Limpia errno y se queda esperando a que escribas una línea
         errno = 0;
         length = getline(&input, &capacity, stdin);
+
+        //Si getline falla o termina:
         if (length == -1) {
             if (errno == EINTR || interrupted || sigchld_received) {
                 interrupted = 0;
@@ -527,7 +568,11 @@ int main(void)
             }
             break;
         }
+
+        //Resetea el flag de Ctrl-C
         interrupted = 0;
+
+        //Hace una copia en memoria dinámica de la línea original antes de pasársela a tokenize (por si el parser modifica input y para guardar el texto en jobs). Si falla por falta de memoria, sale
         text = strdup(input);
         if (text == NULL) {
             perror("strdup");
@@ -535,8 +580,14 @@ int main(void)
         }
         if (length > 0 && text[length - 1] == '\n')
             text[length - 1] = '\0';
+
+        //Llama la libreria del parser para trocear la línea en mandatos, argumentos y redirecciones
         line = tokenize(input);
+
+        //Ignora líneas vacías (cuando solo pulsas Enter).
         if (line != NULL && line->ncommands > 0) {
+
+            //Prueba si es cd, umask, jobs, fg o exit
             result = run_builtin(line);
             if (result == 2) {
                 free(text);
