@@ -1,25 +1,20 @@
-/*
- * Práctica 1 - MiniShell (Sistemas Operativos)
- * Alejandro Cuntin Bariteau y Adrián Hernando Muñoz
- */
-
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
-#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 #include "parser.h"
 
-/* Cada nodo representa una línea completa (puede tener varios procesos en pipe) */
+/* Estructura para guardar la informacion de cada trabajo */
 typedef struct job {
     int id;
     pid_t pgid;
@@ -36,9 +31,11 @@ static int next_job_id = 1;
 static int interactive = 0;
 static pid_t shell_pgid;
 static volatile sig_atomic_t interrupted = 0;
+static volatile sig_atomic_t sigchld_received = 0;
 
-/* Al pulsar Ctrl-C en el prompt no cerramos la shell, solo bajamos de línea.
- * Usamos write porque printf no es segura dentro de un manejador de señales. */
+static void reap_jobs(int notify);
+
+/* Manejador de SIGINT: marca la interrupcion y hace un salto de linea */
 static void on_sigint(int signum)
 {
     ssize_t written;
@@ -49,6 +46,14 @@ static void on_sigint(int signum)
     (void)written;
 }
 
+/* Manejador de SIGCHLD: solo activa el aviso para recoger hijos fuera de la senal */
+static void on_sigchld(int signum)
+{
+    (void)signum;
+    sigchld_received = 1;
+}
+
+/* Instala un manejador de senal usando sigaction */
 static void set_signal(int number, void (*handler)(int))
 {
     struct sigaction action;
@@ -62,6 +67,7 @@ static void set_signal(int number, void (*handler)(int))
     }
 }
 
+/* Libera la memoria asociada a un trabajo */
 static void free_job(job *item)
 {
     free(item->pids);
@@ -69,6 +75,7 @@ static void free_job(job *item)
     free(item);
 }
 
+/* Elimina un trabajo de la lista enlazada y libera su memoria */
 static void remove_job(job *item)
 {
     job **cursor;
@@ -79,8 +86,11 @@ static void remove_job(job *item)
     if (*cursor != NULL)
         *cursor = item->next;
     free_job(item);
+    if (jobs == NULL)
+        next_job_id = 1;
 }
 
+/* Busca el PID terminado en la lista de trabajos y actualiza los restantes */
 static void mark_finished(pid_t pid)
 {
     job *item;
@@ -97,8 +107,8 @@ static void mark_finished(pid_t pid)
     }
 }
 
-/* Recoge hijos terminados sin bloquear (evita zombies) y limpia trabajos acabados */
-static void reap_jobs(void)
+/* Recoge hijos terminados sin bloquear y avisa si acaba un trabajo en background */
+static void reap_jobs(int notify)
 {
     pid_t pid;
     int status;
@@ -109,11 +119,17 @@ static void reap_jobs(void)
         mark_finished(pid);
     for (item = jobs; item != NULL; item = next) {
         next = item->next;
-        if (item->remaining == 0)
+        if (item->remaining == 0) {
+            if (notify && item->id != 0) {
+                printf("\n[%d]+   Done\t%s\n", item->id, item->text);
+                fflush(stdout);
+            }
             remove_job(item);
+        }
     }
 }
 
+/* Abre un fichero y redirige sobre el descriptor indicado (stdin, stdout o stderr) */
 static void redirect_fd(const char *path, int target, int flags)
 {
     int fd;
@@ -132,15 +148,21 @@ static void redirect_fd(const char *path, int target, int flags)
     close(fd);
 }
 
+/* Configura senales, tuberias y redirecciones en el hijo y ejecuta el mandato */
 static void child_command(tline *line, int index, int input_fd,
-                          int output_fd, int close_fd, pid_t pgid)
+                          int output_fd, int close_fd, pid_t pgid,
+                          const sigset_t *oldmask)
 {
-    /* Metemos al hijo en el grupo de la línea para que Ctrl-C no afecte al background */
+    if (sigprocmask(SIG_SETMASK, oldmask, NULL) == -1) {
+        perror("sigprocmask");
+        _exit(EXIT_FAILURE);
+    }
     if (setpgid(0, pgid) == -1 && errno != EACCES) {
         perror("setpgid");
         _exit(EXIT_FAILURE);
     }
     set_signal(SIGINT, SIG_DFL);
+    set_signal(SIGCHLD, SIG_DFL);
     set_signal(SIGQUIT, SIG_DFL);
     set_signal(SIGTTOU, SIG_DFL);
 
@@ -152,8 +174,6 @@ static void child_command(tline *line, int index, int input_fd,
         perror("dup2");
         _exit(EXIT_FAILURE);
     }
-
-    /* Cerramos los descriptores que sobran para que los lectores reciban EOF */
     if (input_fd != STDIN_FILENO)
         close(input_fd);
     if (output_fd != STDOUT_FILENO)
@@ -161,7 +181,6 @@ static void child_command(tline *line, int index, int input_fd,
     if (close_fd >= 0)
         close(close_fd);
 
-    /* Redirección de entrada solo en el primero, salida y error solo en el último */
     if (index == 0)
         redirect_fd(line->redirect_input, STDIN_FILENO, O_RDONLY);
     if (index == line->ncommands - 1) {
@@ -170,7 +189,6 @@ static void child_command(tline *line, int index, int input_fd,
         redirect_fd(line->redirect_error, STDERR_FILENO,
                     O_WRONLY | O_CREAT | O_TRUNC);
     }
-
     if (line->commands[index].filename == NULL) {
         fprintf(stderr, "%s: No se encuentra el mandato\n",
                 line->commands[index].argv[0]);
@@ -182,40 +200,32 @@ static void child_command(tline *line, int index, int input_fd,
     _exit(127);
 }
 
-/* Cede la terminal al grupo en primer plano, espera a todos sus hijos y la recupera */
+/* Cede la terminal al trabajo en primer plano, espera a sus hijos y la recupera */
 static void wait_for_job(job *item)
 {
     pid_t pid;
     int status;
-    int signaled;
 
-    signaled = 0;
     if (interactive && tcsetpgrp(STDIN_FILENO, item->pgid) == -1)
         perror("tcsetpgrp");
     while (item->remaining > 0) {
         pid = waitpid(-item->pgid, &status, 0);
-        if (pid > 0) {
-            if (WIFSIGNALED(status) && WTERMSIG(status) == SIGINT)
-                signaled = 1;
+        if (pid > 0)
             mark_finished(pid);
-        } else if (pid == -1 && errno == EINTR) {
+        else if (pid == -1 && errno == EINTR)
             continue;
-        } else if (pid == -1 && errno == ECHILD) {
+        else if (pid == -1 && errno == ECHILD)
             break;
-        } else {
+        else {
             perror("waitpid");
             break;
         }
     }
     if (interactive && tcsetpgrp(STDIN_FILENO, shell_pgid) == -1)
         perror("tcsetpgrp");
-    if (interactive && signaled) {
-        putchar('\n');
-        fflush(stdout);
-    }
 }
 
-/* Lanza todos los mandatos de la línea en paralelo conectados por pipes */
+/* Lanza todos los mandatos de una linea conectados por tuberias */
 static void run_pipeline(tline *line, const char *text)
 {
     job *item;
@@ -225,6 +235,8 @@ static void run_pipeline(tline *line, const char *text)
     int previous;
     int pipe_fd[2];
     pid_t pid;
+    sigset_t mask;
+    sigset_t oldmask;
 
     item = calloc(1, sizeof(*item));
     if (item == NULL) {
@@ -238,9 +250,15 @@ static void run_pipeline(tline *line, const char *text)
         free_job(item);
         return;
     }
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &mask, &oldmask) == -1) {
+        perror("sigprocmask");
+        free_job(item);
+        return;
+    }
     item->count = line->ncommands;
     previous = STDIN_FILENO;
-
     for (i = 0; i < line->ncommands; i++) {
         pipe_fd[0] = -1;
         pipe_fd[1] = -1;
@@ -260,42 +278,35 @@ static void run_pipeline(tline *line, const char *text)
         if (pid == 0)
             child_command(line, i, previous,
                           pipe_fd[1] >= 0 ? pipe_fd[1] : STDOUT_FILENO,
-                          pipe_fd[0], item->pgid);
-
-        /* El padre también llama a setpgid para evitar condiciones de carrera con el hijo */
+                          pipe_fd[0], item->pgid, &oldmask);
         if (item->pgid == 0)
             item->pgid = pid;
         if (setpgid(pid, item->pgid) == -1 && errno != EACCES && errno != ESRCH)
             perror("setpgid");
-
         item->pids[i] = pid;
         item->last_pid = pid;
         item->remaining++;
-
-        /* Cerramos en el padre lo que ya no hace falta y pasamos el extremo de lectura al siguiente */
         if (previous != STDIN_FILENO)
             close(previous);
         if (pipe_fd[1] >= 0)
             close(pipe_fd[1]);
         previous = pipe_fd[0] >= 0 ? pipe_fd[0] : STDIN_FILENO;
     }
-
     if (previous != STDIN_FILENO)
         close(previous);
     if (item->remaining == 0) {
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
         free_job(item);
         return;
     }
-
     complete = (i == line->ncommands);
     if (!complete) {
-        /* Si falló algún pipe o fork a mitad, paramos los procesos ya lanzados */
+        /* Si fallo algun fork o pipe, terminamos los hijos ya creados */
         for (i = 0; i < item->count; i++) {
             if (item->pids[i] > 0)
                 kill(item->pids[i], SIGTERM);
         }
     }
-
     if (line->background && complete) {
         item->id = next_job_id++;
         tail = &jobs;
@@ -304,15 +315,18 @@ static void run_pipeline(tline *line, const char *text)
         *tail = item;
         printf("[%d]\n", (int)item->last_pid);
         fflush(stdout);
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
     } else {
-        /* Metemos también el foreground en la lista mientras esperamos para rastrear sus PID */
+        /* Metemos el trabajo en la lista mientras esperamos a todos sus hijos */
         item->next = jobs;
         jobs = item;
         wait_for_job(item);
         remove_job(item);
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
     }
 }
 
+/* Mandato interno cd: cambia de directorio y muestra la ruta absoluta actual */
 static void builtin_cd(tcommand *command)
 {
     const char *path;
@@ -340,6 +354,7 @@ static void builtin_cd(tcommand *command)
     }
 }
 
+/* Mandato interno umask: consulta o modifica la mascara en octal (0xxx) */
 static void builtin_umask(tcommand *command)
 {
     const char *value;
@@ -365,45 +380,50 @@ static void builtin_umask(tcommand *command)
         }
         mask = (mode_t)strtoul(value, NULL, 8);
         umask(mask);
-        return;
     }
-    /* umask() modifica la máscara al consultarla, así que la dejamos como estaba */
     old = umask(0);
     umask(old);
     printf("%04o\n", (unsigned int)old);
 }
 
+/* Mandato interno jobs: muestra los trabajos activos en segundo plano */
 static void builtin_jobs(void)
 {
     job *item;
-    int last_id;
-    char mark;
+    sigset_t mask;
+    sigset_t oldmask;
 
-    reap_jobs();
-    last_id = 0;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &mask, &oldmask);
+    sigchld_received = 0;
+    reap_jobs(1);
     for (item = jobs; item != NULL; item = item->next) {
-        if (item->id > last_id)
-            last_id = item->id;
+        if (item->id != 0)
+            printf("[%d]+   Running\t%s\n", item->id, item->text);
     }
-    for (item = jobs; item != NULL; item = item->next) {
-        if (item->id != 0) {
-            mark = (item->id == last_id) ? '+' : ' ';
-            printf("[%d]%c   Running\t%s\n", item->id, mark, item->text);
-        }
-    }
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
 }
 
+/* Mandato interno fg: pasa a primer plano el trabajo indicado o el ultimo */
 static void builtin_fg(tcommand *command)
 {
     job *item;
     job *chosen;
     char *end;
     long id;
+    sigset_t mask;
+    sigset_t oldmask;
 
-    reap_jobs();
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &mask, &oldmask);
+    sigchld_received = 0;
+    reap_jobs(1);
     chosen = NULL;
     if (command->argc > 2) {
         fprintf(stderr, "fg: demasiados argumentos\n");
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
         return;
     }
     if (command->argc == 2) {
@@ -411,6 +431,7 @@ static void builtin_fg(tcommand *command)
         id = strtol(command->argv[1], &end, 10);
         if (errno != 0 || *end != '\0' || id < 1) {
             fprintf(stderr, "fg: identificador inválido\n");
+            sigprocmask(SIG_SETMASK, &oldmask, NULL);
             return;
         }
         for (item = jobs; item != NULL; item = item->next) {
@@ -418,7 +439,6 @@ static void builtin_fg(tcommand *command)
                 chosen = item;
         }
     } else {
-        /* Sin argumento cogemos el último trabajo metido en segundo plano */
         for (item = jobs; item != NULL; item = item->next) {
             if (item->id != 0 && (chosen == NULL || item->id > chosen->id))
                 chosen = item;
@@ -426,6 +446,7 @@ static void builtin_fg(tcommand *command)
     }
     if (chosen == NULL) {
         fprintf(stderr, "fg: trabajo no encontrado\n");
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
         return;
     }
     printf("%s\n", chosen->text);
@@ -434,9 +455,10 @@ static void builtin_fg(tcommand *command)
         perror("kill");
     wait_for_job(chosen);
     remove_job(chosen);
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
 }
 
-/* Devuelve 0 si es mandato externo, 1 si es interno ya ejecutado y 2 si es exit */
+/* Comprueba si el mandato es interno y lo ejecuta (devuelve 2 si es exit) */
 static int run_builtin(tline *line)
 {
     tcommand *command;
@@ -484,20 +506,21 @@ int main(void)
     capacity = 0;
     interactive = isatty(STDIN_FILENO);
     shell_pgid = getpgrp();
-
-    /* Ignoramos SIGTTOU para poder recuperar la terminal con tcsetpgrp */
     set_signal(SIGINT, on_sigint);
+    set_signal(SIGCHLD, on_sigchld);
     set_signal(SIGQUIT, SIG_IGN);
     set_signal(SIGTTOU, SIG_IGN);
-
     for (;;) {
-        reap_jobs();
+        if (sigchld_received) {
+            sigchld_received = 0;
+            reap_jobs(1);
+        }
         printf("msh> ");
         fflush(stdout);
         errno = 0;
         length = getline(&input, &capacity, stdin);
         if (length == -1) {
-            if (errno == EINTR || interrupted) {
+            if (errno == EINTR || interrupted || sigchld_received) {
                 interrupted = 0;
                 clearerr(stdin);
                 continue;
@@ -505,7 +528,6 @@ int main(void)
             break;
         }
         interrupted = 0;
-        /* Guardamos copia de la línea antes de tokenize() para mostrarla en jobs/fg */
         text = strdup(input);
         if (text == NULL) {
             perror("strdup");
@@ -525,7 +547,6 @@ int main(void)
         }
         free(text);
     }
-
     free(input);
     while (jobs != NULL) {
         item = jobs;
