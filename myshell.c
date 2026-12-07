@@ -1,10 +1,6 @@
 /*
- * Práctica 1 de Sistemas Operativos: MiniShell
- * Autores: Alejandro Cuntin Bariteau y Adrián Hernando Muñoz
- *
- * Intérprete de mandatos POSIX con soporte para tuberías de longitud
- * arbitraria, redirecciones (<, >, >&), ejecución en segundo plano (&),
- * mandatos internos (cd, exit, umask, jobs, fg) y gestión de SIGINT.
+ * Práctica 1 - MiniShell (Sistemas Operativos)
+ * Alejandro Cuntin Bariteau y Adrián Hernando Muñoz
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -23,16 +19,16 @@
 
 #include "parser.h"
 
-/* Representa una línea completa en ejecución (uno o varios procesos en pipe). */
+/* Cada nodo representa una línea completa (puede tener varios procesos en pipe) */
 typedef struct job {
-    int id;              /* Identificador visible en jobs (0 si es foreground). */
-    pid_t pgid;          /* Grupo de procesos común a toda la tubería. */
-    pid_t last_pid;      /* PID del último proceso de la tubería. */
-    pid_t *pids;         /* Array dinámico con los PID de cada hijo. */
-    int count;           /* Número total de procesos lanzados en el trabajo. */
-    int remaining;       /* Procesos que aún no han terminado. */
-    char *text;          /* Copia de la línea original para jobs y fg. */
-    struct job *next;    /* Siguiente trabajo en la lista enlazada. */
+    int id;
+    pid_t pgid;
+    pid_t last_pid;
+    pid_t *pids;
+    int count;
+    int remaining;
+    char *text;
+    struct job *next;
 } job;
 
 static job *jobs = NULL;
@@ -41,11 +37,8 @@ static int interactive = 0;
 static pid_t shell_pgid;
 static volatile sig_atomic_t interrupted = 0;
 
-/*
- * Manejador de SIGINT para el propio minishell.
- * Evita que Ctrl-C cierre el intérprete y fuerza un salto de línea
- * usando write() por ser segura dentro de un manejador de señales.
- */
+/* Al pulsar Ctrl-C en el prompt no cerramos la shell, solo bajamos de línea.
+ * Usamos write porque printf no es segura dentro de un manejador de señales. */
 static void on_sigint(int signum)
 {
     ssize_t written;
@@ -56,7 +49,6 @@ static void on_sigint(int signum)
     (void)written;
 }
 
-/* Instala un manejador para la señal indicada sin reiniciar llamadas bloqueantes. */
 static void set_signal(int number, void (*handler)(int))
 {
     struct sigaction action;
@@ -70,7 +62,6 @@ static void set_signal(int number, void (*handler)(int))
     }
 }
 
-/* Libera toda la memoria dinámica asociada a un trabajo. */
 static void free_job(job *item)
 {
     free(item->pids);
@@ -78,7 +69,6 @@ static void free_job(job *item)
     free(item);
 }
 
-/* Desenlaza un trabajo de la lista global y libera su memoria. */
 static void remove_job(job *item)
 {
     job **cursor;
@@ -91,7 +81,6 @@ static void remove_job(job *item)
     free_job(item);
 }
 
-/* Marca como finalizado un PID concreto dentro de la lista de trabajos. */
 static void mark_finished(pid_t pid)
 {
     job *item;
@@ -108,10 +97,7 @@ static void mark_finished(pid_t pid)
     }
 }
 
-/*
- * Recoge sin bloquear (WNOHANG) todos los hijos que hayan terminado para
- * evitar procesos zombis y elimina de la lista los trabajos ya completados.
- */
+/* Recoge hijos terminados sin bloquear (evita zombies) y limpia trabajos acabados */
 static void reap_jobs(void)
 {
     pid_t pid;
@@ -128,7 +114,6 @@ static void reap_jobs(void)
     }
 }
 
-/* Abre un fichero y redirige hacia él el descriptor estándar indicado. */
 static void redirect_fd(const char *path, int target, int flags)
 {
     int fd;
@@ -147,15 +132,10 @@ static void redirect_fd(const char *path, int target, int flags)
     close(fd);
 }
 
-/*
- * Código que ejecuta cada proceso hijo de una tubería:
- * configura su grupo de procesos, restaura las señales por defecto,
- * enlaza los descriptores de las tuberías y redirecciones, y llama a execv().
- */
 static void child_command(tline *line, int index, int input_fd,
                           int output_fd, int close_fd, pid_t pgid)
 {
-    /* Coloca al hijo en el grupo del trabajo para aislar SIGINT. */
+    /* Metemos al hijo en el grupo de la línea para que Ctrl-C no afecte al background */
     if (setpgid(0, pgid) == -1 && errno != EACCES) {
         perror("setpgid");
         _exit(EXIT_FAILURE);
@@ -164,7 +144,6 @@ static void child_command(tline *line, int index, int input_fd,
     set_signal(SIGQUIT, SIG_DFL);
     set_signal(SIGTTOU, SIG_DFL);
 
-    /* Conecta los extremos de tubería con entrada/salida estándar. */
     if (input_fd != STDIN_FILENO && dup2(input_fd, STDIN_FILENO) == -1) {
         perror("dup2");
         _exit(EXIT_FAILURE);
@@ -174,7 +153,7 @@ static void child_command(tline *line, int index, int input_fd,
         _exit(EXIT_FAILURE);
     }
 
-    /* Cierra todos los descriptores auxiliares para no bloquear EOF. */
+    /* Cerramos los descriptores que sobran para que los lectores reciban EOF */
     if (input_fd != STDIN_FILENO)
         close(input_fd);
     if (output_fd != STDOUT_FILENO)
@@ -182,7 +161,7 @@ static void child_command(tline *line, int index, int input_fd,
     if (close_fd >= 0)
         close(close_fd);
 
-    /* Aplica redirecciones de fichero solo en los extremos de la tubería. */
+    /* Redirección de entrada solo en el primero, salida y error solo en el último */
     if (index == 0)
         redirect_fd(line->redirect_input, STDIN_FILENO, O_RDONLY);
     if (index == line->ncommands - 1) {
@@ -203,10 +182,7 @@ static void child_command(tline *line, int index, int input_fd,
     _exit(127);
 }
 
-/*
- * Cede el control de la terminal al grupo en primer plano, espera a que
- * terminen todos sus procesos y devuelve el control de la terminal al minishell.
- */
+/* Cede la terminal al grupo en primer plano, espera a todos sus hijos y la recupera */
 static void wait_for_job(job *item)
 {
     pid_t pid;
@@ -239,11 +215,7 @@ static void wait_for_job(job *item)
     }
 }
 
-/*
- * Lanza en paralelo todos los mandatos de la línea comunicados por tuberías.
- * Si termina en '&', registra el trabajo en segundo plano y muestra su PID;
- * en caso contrario, espera a que concluya toda la tubería.
- */
+/* Lanza todos los mandatos de la línea en paralelo conectados por pipes */
 static void run_pipeline(tline *line, const char *text)
 {
     job *item;
@@ -269,7 +241,6 @@ static void run_pipeline(tline *line, const char *text)
     item->count = line->ncommands;
     previous = STDIN_FILENO;
 
-    /* Crea las tuberías necesarias y lanza cada hijo de izquierda a derecha. */
     for (i = 0; i < line->ncommands; i++) {
         pipe_fd[0] = -1;
         pipe_fd[1] = -1;
@@ -291,7 +262,7 @@ static void run_pipeline(tline *line, const char *text)
                           pipe_fd[1] >= 0 ? pipe_fd[1] : STDOUT_FILENO,
                           pipe_fd[0], item->pgid);
 
-        /* El primer hijo define el grupo de procesos (pgid) del trabajo. */
+        /* El padre también llama a setpgid para evitar condiciones de carrera con el hijo */
         if (item->pgid == 0)
             item->pgid = pid;
         if (setpgid(pid, item->pgid) == -1 && errno != EACCES && errno != ESRCH)
@@ -301,7 +272,7 @@ static void run_pipeline(tline *line, const char *text)
         item->last_pid = pid;
         item->remaining++;
 
-        /* El padre cierra los extremos que ya no necesita y guarda el de lectura. */
+        /* Cerramos en el padre lo que ya no hace falta y pasamos el extremo de lectura al siguiente */
         if (previous != STDIN_FILENO)
             close(previous);
         if (pipe_fd[1] >= 0)
@@ -318,7 +289,7 @@ static void run_pipeline(tline *line, const char *text)
 
     complete = (i == line->ncommands);
     if (!complete) {
-        /* Si falló pipe() o fork() a mitad, se detienen los hijos ya creados. */
+        /* Si falló algún pipe o fork a mitad, paramos los procesos ya lanzados */
         for (i = 0; i < item->count; i++) {
             if (item->pids[i] > 0)
                 kill(item->pids[i], SIGTERM);
@@ -334,7 +305,7 @@ static void run_pipeline(tline *line, const char *text)
         printf("[%d]\n", (int)item->last_pid);
         fflush(stdout);
     } else {
-        /* Se inserta temporalmente en la lista para rastrear todos sus PID. */
+        /* Metemos también el foreground en la lista mientras esperamos para rastrear sus PID */
         item->next = jobs;
         jobs = item;
         wait_for_job(item);
@@ -342,10 +313,6 @@ static void run_pipeline(tline *line, const char *text)
     }
 }
 
-/*
- * Mandato interno cd: cambia el directorio de trabajo del minishell
- * (a HOME si no recibe argumentos) y muestra la nueva ruta absoluta.
- */
 static void builtin_cd(tcommand *command)
 {
     const char *path;
@@ -373,10 +340,6 @@ static void builtin_cd(tcommand *command)
     }
 }
 
-/*
- * Mandato interno umask: sin argumentos imprime la máscara actual en octal;
- * con un argumento de la forma 0xxx (dígitos octales) actualiza la máscara.
- */
 static void builtin_umask(tcommand *command)
 {
     const char *value;
@@ -404,12 +367,12 @@ static void builtin_umask(tcommand *command)
         umask(mask);
         return;
     }
+    /* umask() modifica la máscara al consultarla, así que la dejamos como estaba */
     old = umask(0);
     umask(old);
     printf("%04o\n", (unsigned int)old);
 }
 
-/* Mandato interno jobs: limpia trabajos terminados y muestra los activos. */
 static void builtin_jobs(void)
 {
     job *item;
@@ -430,10 +393,6 @@ static void builtin_jobs(void)
     }
 }
 
-/*
- * Mandato interno fg: pasa a primer plano el trabajo indicado por su id,
- * o el último trabajo lanzado en segundo plano si no se indica ninguno.
- */
 static void builtin_fg(tcommand *command)
 {
     job *item;
@@ -459,6 +418,7 @@ static void builtin_fg(tcommand *command)
                 chosen = item;
         }
     } else {
+        /* Sin argumento cogemos el último trabajo metido en segundo plano */
         for (item = jobs; item != NULL; item = item->next) {
             if (item->id != 0 && (chosen == NULL || item->id > chosen->id))
                 chosen = item;
@@ -476,10 +436,7 @@ static void builtin_fg(tcommand *command)
     remove_job(chosen);
 }
 
-/*
- * Comprueba si la línea corresponde a un mandato interno y lo ejecuta.
- * Devuelve: 0 si es mandato externo, 1 si ya se atendió, 2 si es exit.
- */
+/* Devuelve 0 si es mandato externo, 1 si es interno ya ejecutado y 2 si es exit */
 static int run_builtin(tline *line)
 {
     tcommand *command;
@@ -513,7 +470,6 @@ static int run_builtin(tline *line)
     return 1;
 }
 
-/* Bucle principal del intérprete: muestra el prompt, analiza y ejecuta líneas. */
 int main(void)
 {
     char *input;
@@ -529,7 +485,7 @@ int main(void)
     interactive = isatty(STDIN_FILENO);
     shell_pgid = getpgrp();
 
-    /* El minishell no muere con Ctrl-C ni se detiene al devolver la terminal. */
+    /* Ignoramos SIGTTOU para poder recuperar la terminal con tcsetpgrp */
     set_signal(SIGINT, on_sigint);
     set_signal(SIGQUIT, SIG_IGN);
     set_signal(SIGTTOU, SIG_IGN);
@@ -549,6 +505,7 @@ int main(void)
             break;
         }
         interrupted = 0;
+        /* Guardamos copia de la línea antes de tokenize() para mostrarla en jobs/fg */
         text = strdup(input);
         if (text == NULL) {
             perror("strdup");
@@ -569,7 +526,6 @@ int main(void)
         free(text);
     }
 
-    /* Liberación de la memoria dinámica gestionada por el minishell. */
     free(input);
     while (jobs != NULL) {
         item = jobs;
