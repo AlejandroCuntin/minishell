@@ -249,19 +249,39 @@ static void reap_jobs(int notify)
 static void redirect_fd(const char *path, int target, int flags)
 {
 
+    //puntero path nombre del fichero al que redirigir (viene del parser)
+    //flags es el modo de apertura (lectura, escritura)
+    /*
+        0 -> Entrada Normal (conectado al teclado)
+        1 -> Salida Normal (concetado a la pantalla)
+        2 -> Salida de errores (por defecto conectado a la pantalla)
+    */
+
+    //Guardaremos el numero de descriptor temporal al abrir el archivo
     int fd;
 
+    //Si el camino es nulo entonces sealimos de la función.
     if (path == NULL)
         return;
+    
+    //Abrimos el fichero, 0666 permisos en base octal (lectura y escritura)
     fd = open(path, flags, 0666);
+
+    //Si no podemos abrirlo
     if (fd == -1) {
         fprintf(stderr, "%s: Error. %s\n", path, strerror(errno));
-        _exit(EXIT_FAILURE);
+
+    //Como estamos dentro de un proceso hijo creado con fork(), _exit() evita vaciar dos veces los buffers de stdio
+     _exit(EXIT_FAILURE);
     }
+
+    //copiamos el fichero dentro de target, para que así el commando al fichero funcione
     if (dup2(fd, target) == -1) {
         perror("dup2");
         _exit(EXIT_FAILURE);
     }
+
+    //Como el fichero ya se ha duplicado sobre target, cerramos el descriptor temporal fd
     close(fd);
 }
 
