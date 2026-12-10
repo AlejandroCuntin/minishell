@@ -286,22 +286,43 @@ static void redirect_fd(const char *path, int target, int flags)
 }
 
 /* Configura senales, tuberias y redirecciones en el hijo y ejecuta el mandato */
+//Esta función es todo lo que hace cada proceso hijo recien nacido tras el fork(), justo antes de transformarse en el comando real como (ls, grep, etc) con execv()
 static void child_command(tline *line, int index, int input_fd,
                           int output_fd, int close_fd, pid_t pgid,
                           const sigset_t *oldmask)
 {
+
+    /*
+    tline *line es la estructura del parser con toda la línea analizada (lista de comandos, argumentos y nombres de ficheros de redirección)
+    index es la posicion que ocupa el hijo en la tubería (0 si es el primero, 1 el segundo, etc)
+    input_fd: de donde debe leer este hijo
+    output_fd: Adónde debe escribir el hijo
+    close_fd: El extremo de lectura de la tubería recíen creada para el siguiente hijo
+    gpid: El ID del grupo de procesos del trabajo (0 si este es el primer hijo de la tubería, o el PID del primer hijo para todos los demás)
+    oldmask: máscara original que tenia el padre
+    */
+
+
+    //Restauramos la mascara de señales original, "oldmasK", si falla muestra un error y cierra el hijo
     if (sigprocmask(SIG_SETMASK, oldmask, NULL) == -1) {
         perror("sigprocmask");
         _exit(EXIT_FAILURE);
     }
+
+    //Metemos a este proceso hijo, dentro del grupo de procesos pgid del trabajo
     if (setpgid(0, pgid) == -1 && errno != EACCES) {
         perror("setpgid");
         _exit(EXIT_FAILURE);
     }
+
+    //Devuelve Ctrl + C (SIGINT) , termina el proceso
     set_signal(SIGINT, SIG_DFL);
+
+    //Por si este proceso hijo a su vez crea sus propios subprocesos
     set_signal(SIGCHLD, SIG_DFL);
     set_signal(SIGQUIT, SIG_DFL);
     set_signal(SIGTTOU, SIG_DFL);
+
 
     if (input_fd != STDIN_FILENO && dup2(input_fd, STDIN_FILENO) == -1) {
         perror("dup2");
@@ -524,21 +545,43 @@ static void builtin_umask(tcommand *command)
 }
 
 /* Mandato interno jobs: muestra los trabajos activos en segundo plano */
+//Implementamos el mandato interno jobs, que muestra por pantalla todos los trabajos que siguen corriendo en segundo plano.
 static void builtin_jobs(void)
 {
+    //Listamos la tabla actual de trabajos
+
+    //Puntero auxiliar para recorrer la lista enlazda
     job *item;
+
+    //Conjutno de las señales donde meteremos SIGCHLD para bloquearla temporalmente
     sigset_t mask;
+
+    //Guardamos la máscara anterior de señales anterior para restaurarla al salir de la función.
     sigset_t oldmask;
 
+    //Vaciamos el conjunto de mask
     sigemptyset(&mask);
+
+    //Añadimos la señal SIGCHLD al conjunto mask
     sigaddset(&mask, SIGCHLD);
+
+    //Bloqueamos temporalmente SIGCHLD (guardando el estado previo en oldmask) mientras vamos a limpiar y recorrer la lista jobs
     sigprocmask(SIG_BLOCK, &mask, &oldmask);
+
+    //Lo ponemos a 0 porque vamos a recorrerlo manualmente
     sigchld_received = 0;
+
+    //Limpiamos y nos avisa con Done de cualquier trabajo que hubiese terminado justo antes de ejecutar jobs.
     reap_jobs(1);
+
+    //Recorremos todos los trabajos que siguen vivos en la lista enlazada.
     for (item = jobs; item != NULL; item = item->next) {
+        //Si son trabajos en segundo plano, los imprimimos
         if (item->id != 0)
             printf("[%d]+   Running\t%s\n", item->id, item->text);
     }
+
+    //Restauramos la máscara de señales original.
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
 }
 
