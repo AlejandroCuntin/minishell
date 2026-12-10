@@ -99,8 +99,8 @@ static void on_sigchld(int signum)
 static void set_signal(int number, void (*handler)(int))
 {
 
-    //Recibe por parametro, el numero de la señal que queremos configurar (SIGINT por ejemplo)
-    //Recibe un puntero a la función que manejará (como on_sigint o on_sigchld)
+    /* Recibe por parametro, el numero de la señal que queremos configurar (SIGINT por ejemplo)
+    Recibe un puntero a la función que manejará (como on_sigint o on_sigchld) */
     struct sigaction action;
 
     //Inicializa a 0 la variable local "action" para que no tenga basura en la pila
@@ -139,16 +139,17 @@ static void remove_job(job *item)
     //Recibe el puntero al nodo job que acaba de terminar y queremos borrar
 
     //Es un puntero a puntero. Apunta al puntero al que esta apuntando a job.
-    job **cursor;   // cursor -> puntero item -> job (trabajo)
+    job **cursor;   // **cursor -> *cursor -> job (trabajo)
 
-    //Apuntando a la direccion de memoria de la variable jobs
-    //Ahora *cursor = jobs, es decir el primer nodo de nuestra lista
+    /*Apuntando a la direccion de memoria de la variable jobs
+    Ahora *cursor = jobs, es decir el primer nodo de nuestra lista */
     cursor = &jobs;
 
     //Recorremos toda la lista, mientras cursor no sea el puntero que buscamos item
     while (*cursor != NULL && *cursor != item)
-        //Mientras no lleguemos al final de la lista pasamos al siguiente "next",
-        //Ponemos apuntando a cursor al puntero que apunta al siguiente nodo
+    
+        /* Mientras no lleguemos al final de la lista pasamos al siguiente "next",
+        Ponemos apuntando a cursor al puntero que apunta al siguiente nodo */
         cursor = &(*cursor)->next;
 
     //Si encontramos el nodo, entonces ponemos el puntero cursor apuntando a lo mismo que apunta el next del nodo que queremos eliminar
@@ -166,16 +167,30 @@ static void remove_job(job *item)
 
 
 /* Busca el PID terminado en la lista de trabajos y actualiza los restantes */
+//Sirve para registrar que un proceso hijo concreto acaba de terminar.
 static void mark_finished(pid_t pid)
 {
-    //Dado un pid que acaba de terminar, lo busca en los trabajos de la lista, lo pone a 0 y resta 1 a item->remaining
+    //Recibe el pid del proceso hijo que acaba de terminar (devuelto por waitpit en reap_jobs o en wait_for_job)
     job *item;
+
+    //Indice para recorrer el array pids de cada trabajo
     int i;
 
+    //Recorremos la todos los trabajos activos.
+    //Avanza usando los punteros, cada vez que quiere pasar al siguiente usa el puntero next
     for (item = jobs; item != NULL; item = item->next) {
+
+        /* Bucle interno, un trabajo puede ser una tubería con varios procesos.
+        Revisamos todas las casillas del array de item->pids de ese trabajo*/
         for (i = 0; i < item->count; i++) {
+
+            //Comprobamos si es el hijo que acaba de terminar
             if (item->pids[i] == pid) {
+
+                //Si lo es entonces borramos el PID poniendolo a 0 para dejar marcado que ese hijo terminó
                 item->pids[i] = 0;
+
+                //Y restamos 1 al contador de procesos vivos de ese trabajo
                 item->remaining--;
                 return;
             }
