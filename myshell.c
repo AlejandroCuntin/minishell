@@ -14,35 +14,76 @@
 
 #include "parser.h"
 
+
+
 /* Estructura para guardar la informacion de cada trabajo */
+//La idea es que cada trabajo es un nodo en una lista enlazada, donde hay un puntero apuntando al siguiente nodo, es decir al siguiente trabajo
 typedef struct job {
+    //Numero identificador del trabajo en segundo plano, para usarlo con jobs o fg 1, si el trabajo se ejecuta en primer plano se queda en 0
     int id;
+
+    //Id del grupo de procesos del trabajo (Process Group ID).
+    //Todos los hijos de una misma tubería se meten en el mismo grupo
     pid_t pgid;
+
+    //EL PID del último proceso creado en la tubería
     pid_t last_pid;
+
+    //Array con los PIDs de todos los procesos hijos que forman el trabajo.
     pid_t *pids;
+
+    //Cantidad total de procesos que tenía la línea
     int count;
+
+    //Cuantos procesos siguen vivos
     int remaining;
+
+    //Copiamos el commando que el usuario a escrito en la terminal
     char *text;
+
+    //Puntero al siguiente trabajo, formando una lista enlazada simple con todos los trabajos activos
     struct job *next;
 } job;
 
+//Definimos el primer nodo de la lista enlazada, donde se guardan los trabajos en ejecucion.
 static job *jobs = NULL;
+
+//Contador para ir asignando el id a los proximos trabajos en background, cuando la lista queda vacia se reinicia a 1
 static int next_job_id = 1;
+
+//Guardamos el resultado de isatty(STDIN_FILENO). 
+//El resultado depende de si viene de una terminal es decir 1 o de un script 0
 static int interactive = 0;
+
+//Guarda el ID del grupo de procesos de este propio archivo.
 static pid_t shell_pgid;
+
+//Lo pone a 1 cuando interrumpimos un proceso es decir cuando hacemos Ctrl + C.
 static volatile sig_atomic_t interrupted = 0;
+
+//Cuando un proceso hijo termina lo pone a 1
 static volatile sig_atomic_t sigchld_received = 0;
 
 static void reap_jobs(int notify);
 
 /* Manejador de SIGINT: marca la interrupcion y hace un salto de linea */
+//SIGINT es la señal que se envía cuando pulsamos Ctrl+C en la terminal´
+//Basicamente cancela la línea actual, y salta a una línea nueva y vuelve a mostras msh>
+
 static void on_sigint(int signum)
 {
     ssize_t written;
 
+    //Evita que el compilador lance un error por parámetro sin usae
     (void)signum;
+
+    //Sirve para avisar al bucle principal de que getline falló porque se ha interrumpido
     interrupted = 1;
+
+    //Imprime el salto de linea en la salida estándar para que el siguiente prompt msh> aparezca abajo
     written = write(STDOUT_FILENO, "\n", 1);
+
+    //Igual que sigsum, en este caso ignora el valor de retorno de write()
     (void)written;
 }
 
@@ -54,14 +95,26 @@ static void on_sigchld(int signum)
 }
 
 /* Instala un manejador de senal usando sigaction */
+//Es una función auxiliar para configurar qué debe hacer el proceso cuando recibe la señal
 static void set_signal(int number, void (*handler)(int))
 {
+
+    //Recibe por parametro, el numero de la señal que queremos configurar (SIGINT por ejemplo)
+    //Recibe un puntero a la función que manejará (como on_sigint o on_sigchld)
     struct sigaction action;
 
+    //Inicializa a 0 la variable local "action" para que no tenga basura en la pila
     memset(&action, 0, sizeof(action));
+    
+    //Asignamos la función manejadora (o SIG_IGN o SIG_DFL) a la estructura
     action.sa_handler = handler;
+
+    //Inicializamos la máscara de señales adicionales 
     sigemptyset(&action.sa_mask);
+
+    //Verificamos que se ha registrado la nueva acción en el sistema operativo.
     if (sigaction(number, &action, NULL) == -1) {
+        //Como tercer parametro de sigaction, es NULL ya que no necesitamos guardar una configuración anterior
         perror("sigaction");
         exit(EXIT_FAILURE);
     }
@@ -70,8 +123,11 @@ static void set_signal(int number, void (*handler)(int))
 /* Libera la memoria asociada a un trabajo */
 static void free_job(job *item)
 {
+    //Liberamos memoria del array de identificadores de procesos 
     free(item->pids);
+    //Liberamos tambien el commando que hemos escrito en la shell
     free(item->text);
+    //Liberamos al completo todo el struct, es decir el nodo o trabajo de nuestra lista
     free(item);
 }
 
