@@ -170,13 +170,15 @@ static void remove_job(job *item)
 //Sirve para registrar que un proceso hijo concreto acaba de terminar.
 static void mark_finished(pid_t pid)
 {
-    //Recibe el pid del proceso hijo que acaba de terminar (devuelto por waitpit en reap_jobs o en wait_for_job)
+    //Recibe el pid del proceso hijo que acaba de terminar (devuelto por waitpid en reap_jobs o en wait_for_job)
+
+    //Puntero para ir recorriendo nodo a nodo la lista enlazada de trabajos
     job *item;
 
     //Indice para recorrer el array pids de cada trabajo
     int i;
 
-    //Recorremos la todos los trabajos activos.
+    //Recorremos todos los trabajos activos.
     //Avanza usando los punteros, cada vez que quiere pasar al siguiente usa el puntero next
     for (item = jobs; item != NULL; item = item->next) {
 
@@ -201,21 +203,43 @@ static void mark_finished(pid_t pid)
 /* Recoge hijos terminados sin bloquear y avisa si acaba un trabajo en background */
 static void reap_jobs(int notify)
 {
-    //Hace un bucle con waitpid(-1, &status, WNOHANG) para recoger todos los hijos terminados sin bloquear (evitando procesos zombis.
+
+    //Recibe 1 o 0 que indica si queremos imprimir por pantalla el mensaje Done
+
+    //Guardamos el PID de cada hijo terminado que nos va devolviendo waitpid
     pid_t pid;
+
+    //El sistema operativo escribe el estado de salida del hijo, necesario para waitpid
     int status;
+
+    //Puntero para recorrer la lista de trabajos de nuevo.
     job *item;
+
+    //Puntero auxiliar clave para guardar cuál es el siguiente nodo antes de borrar item.
     job *next;
 
+    //Hace un bucle con waitpid para recoger todos los hijos terminados sin bloquear.
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
+
+        //Si ha terminado algun proceso hijo entonces llama a:
         mark_finished(pid);
+
+    //Recorre la lista para ver cuales han terminado del todo.
     for (item = jobs; item != NULL; item = next) {
+
+        //Antes de eliminar el trabajo que apunte al siguiente trabajo
         next = item->next;
+
+        //Si no quedan procesos hijos vivos dentro de este trabajo en concreto  "item" entonces notificamos con "Done"
         if (item->remaining == 0) {
             if (notify && item->id != 0) {
                 printf("\n[%d]+   Done\t%s\n", item->id, item->text);
-                fflush(stdout);
+
+                //Lo imprimimos automaticamente por pantalla, lo forzamos.
+                fflush(stdout); 
             }
+
+            //Eliminamos el trabajo despues de saber que ha terminado
             remove_job(item);
         }
     }
