@@ -121,6 +121,7 @@ static void set_signal(int number, void (*handler)(int))
 }
 
 /* Libera la memoria asociada a un trabajo */
+//Si queremos eliminar un trabajo tenemos que liberar la memoria de ese trabajo
 static void free_job(job *item)
 {
     //Liberamos memoria del array de identificadores de procesos 
@@ -132,20 +133,37 @@ static void free_job(job *item)
 }
 
 /* Elimina un trabajo de la lista enlazada y libera su memoria */
+//Puntero que apunta al trabajo que eliminamos, apunta al siguiente trabajo.
 static void remove_job(job *item)
 {
-    //Busca un job en la lista enlazada usando el doble puntero cursor, lo desengancha, llamda a free_job y, si la lista queda vacía, reinicia next_job_id = 1
-    job **cursor;
+    //Recibe el puntero al nodo job que acaba de terminar y queremos borrar
 
+    //Es un puntero a puntero. Apunta al puntero al que esta apuntando a job.
+    job **cursor;   // cursor -> puntero item -> job (trabajo)
+
+    //Apuntando a la direccion de memoria de la variable jobs
+    //Ahora *cursor = jobs, es decir el primer nodo de nuestra lista
     cursor = &jobs;
+
+    //Recorremos toda la lista, mientras cursor no sea el puntero que buscamos item
     while (*cursor != NULL && *cursor != item)
+        //Mientras no lleguemos al final de la lista pasamos al siguiente "next",
+        //Ponemos apuntando a cursor al puntero que apunta al siguiente nodo
         cursor = &(*cursor)->next;
+
+    //Si encontramos el nodo, entonces ponemos el puntero cursor apuntando a lo mismo que apunta el next del nodo que queremos eliminar
     if (*cursor != NULL)
         *cursor = item->next;
+
+    //Libermaos memoria de todo el trabajo, gracias a la función que hemos hecho
     free_job(item);
+
+    //Si la lista de trabajos se queda vacía entonces se reinicia el contador de trabajos en segundo plano a 1
     if (jobs == NULL)
         next_job_id = 1;
 }
+
+
 
 /* Busca el PID terminado en la lista de trabajos y actualiza los restantes */
 static void mark_finished(pid_t pid)
